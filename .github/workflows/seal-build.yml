@@ -1,0 +1,165 @@
+name: seal-build
+
+# golang.org/x/net has no GitHub Actions CI upstream (it is tested on the Go
+# project's LUCI builders with `go test ./...`). This workflow reproduces that:
+# it packs the module zip the way proxy.golang.org does, builds every package,
+# and runs the full test suite.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run (empty = full suite)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  MODULE_PATH: golang.org/x/net
+  MODULE_VERSION: v0.45.0
+  GOTOOLCHAIN: local
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # go.mod declares `go 1.24.0` as the minimum; 1.25.1 was the current Go
+          # release when v0.45.0 was tagged (2025-10-07). The http2 test files
+          # are gated on `go1.25 || goexperiment.synctest`, so a 1.24 toolchain
+          # would silently compile none of them.
+          go-version: "1.25.1"
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Pack module zip (golang.org/x/mod/zip.CreateFromDir)
+        run: |
+          set -euo pipefail
+          helper="$RUNNER_TEMP/modzip"
+          mkdir -p "$helper" "$RUNNER_TEMP/out"
+          cat > "$helper/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	if len(os.Args) != 5 {
+          		log.Fatal("usage: modzip <module-path> <version> <source-dir> <output-zip>")
+          	}
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          (cd "$helper" && go mod init example.com/modzip && go get golang.org/x/mod@v0.28.0 && go build -o modzip .)
+          # Pack from a copy of the tree without this workflow (upstream ships no
+          # .github directory) and before any build/test byproducts exist.
+          src="$RUNNER_TEMP/modsrc"
+          mkdir -p "$src"
+          tar -C "$GITHUB_WORKSPACE" --exclude=./.git --exclude=./.github -cf - . | tar -C "$src" -xf -
+          "$helper/modzip" "$MODULE_PATH" "$MODULE_VERSION" "$src" "$RUNNER_TEMP/out/$MODULE_VERSION.zip"
+          unzip -l "$RUNNER_TEMP/out/$MODULE_VERSION.zip" | tail -n 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/out/v0.45.0.zip
+          if-no-files-found: error
+
+      - name: Build
+        run: go build -v ./...
+
+      - name: Test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+          # internal/http3 tests are gated on `go1.24 && goexperiment.synctest`
+          # (synctest.Run API); enable the experiment so they compile and run.
+          GOEXPERIMENT: synctest
+        run: |
+          set -uo pipefail
+          if [ -n "$TEST_FILTER" ]; then
+            # Scoped run: anchor each name and fail closed if a selected test did not run.
+            go test -v -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            rc=${PIPESTATUS[0]}
+            [ "$rc" -eq 0 ] || exit "$rc"
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/scoped.log" || { echo "selected test $t did not run"; exit 1; }
+            done
+            echo "TEST SUMMARY: $(grep -c -- '--- PASS:' "$RUNNER_TEMP/scoped.log") passed, $(grep -c -- '--- FAIL:' "$RUNNER_TEMP/scoped.log") failed"
+            exit 0
+          fi
+          go test -json ./... > "$RUNNER_TEMP/test.json"
+          rc=$?
+          python3 - "$RUNNER_TEMP/test.json" <<'PY'
+          import json, re, sys
+          from collections import defaultdict, OrderedDict
+          out = defaultdict(list)
+          res = {}
+          pkgs = OrderedDict()
+          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+              line = line.strip()
+              if not line.startswith("{"):
+                  print(line)
+                  continue
+              e = json.loads(line)
+              p, t, a = e.get("Package", ""), e.get("Test"), e.get("Action")
+              if a == "output":
+                  if t:
+                      out[(p, t)].append(e.get("Output", ""))
+                  else:
+                      o = e.get("Output", "")
+                      if o.startswith(("ok ", "FAIL", "?   ", "--- FAIL", "panic")) or "build failed" in o or "[setup failed]" in o:
+                          pkgs.setdefault(p, []).append(o.rstrip())
+              elif a in ("pass", "fail", "skip") and t:
+                  res[(p, t)] = a
+          print("=== Per-package results ===")
+          for p, lines in pkgs.items():
+              for l in lines:
+                  print(l)
+          fails = [k for k, v in res.items() if v == "fail"]
+          if fails:
+              print("=== Failed tests ===")
+              for p, t in fails:
+                  print(f"--- FAIL: {p}.{t}")
+                  for o in out[(p, t)]:
+                      print("    " + o.rstrip())
+          skips = defaultdict(list)
+          for (p, t), v in res.items():
+              if v != "skip":
+                  continue
+              reasons = []
+              for o in out[(p, t)]:
+                  s = o.strip()
+                  if not s or s.startswith(("=== ", "--- SKIP")):
+                      continue
+                  reasons.append(re.sub(r"^\S+\.go:\d+: ", "", s))
+              skips["; ".join(reasons) or "(no reason printed)"].append(f"{p}.{t}")
+          if skips:
+              print("=== Skipped tests (one line per reason) ===")
+              for r, ts in sorted(skips.items(), key=lambda kv: -len(kv[1])):
+                  print(f"SKIP [{len(ts)}] reason: {r[:300]} :: {', '.join(ts)}")
+          top = [k for k in res if "/" not in k[1]]
+          n = lambda keys, v: sum(1 for k in keys if res[k] == v)
+          print(f"TEST SUMMARY (top-level tests): {n(top,'pass')} passed, {n(top,'fail')} failed, {n(top,'skip')} skipped")
+          print(f"TEST SUMMARY (incl. subtests): {n(res,'pass')} passed, {n(res,'fail')} failed, {n(res,'skip')} skipped")
+          PY
+          exit "$rc"
